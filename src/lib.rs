@@ -1,4 +1,5 @@
 pub mod acl;
+pub mod aof;
 pub mod command;
 pub mod config;
 pub mod geo;

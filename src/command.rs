@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::acl::AclManager;
+use crate::aof::AofWriter;
 use crate::config::{Config, Role};
 use crate::geo;
 use crate::rdb::EMPTY_RDB;
@@ -16,16 +17,22 @@ pub struct SharedState {
     pub replication: ReplicationManager,
     pub pubsub: PubSubBroker,
     pub acl: AclManager,
+    pub aof: AofWriter,
 }
 
 impl SharedState {
     pub fn new(config: Config) -> Self {
+        Self::new_with_aof(config, AofWriter::disabled())
+    }
+
+    pub fn new_with_aof(config: Config, aof: AofWriter) -> Self {
         Self {
             config,
             store: Store::new(),
             replication: ReplicationManager::new(),
             pubsub: PubSubBroker::new(),
             acl: AclManager::new(),
+            aof,
         }
     }
 }
@@ -136,18 +143,17 @@ pub fn execute_command(
         )),
     };
 
-    if allow_propagate
-        && state.config.is_master()
-        && is_write_command(&cmd)
-        && !matches!(reply, RespValue::Error(_))
-    {
+    if allow_propagate && is_write_command(&cmd) && !matches!(reply, RespValue::Error(_)) {
         let raw = RespValue::Array(
             args.iter()
                 .map(|a| RespValue::BulkString(a.clone()))
                 .collect(),
         )
         .encode();
-        state.replication.propagate(&raw);
+        state.aof.append(&raw);
+        if state.config.is_master() {
+            state.replication.propagate(&raw);
+        }
     }
 
     CommandOutcome::Reply(reply)
@@ -232,22 +238,38 @@ fn handle_config(args: &[Vec<u8>], state: &SharedState) -> RespValue {
     if args.len() < 3 || !args[1].eq_ignore_ascii_case(b"GET") {
         return RespValue::error("ERR unsupported CONFIG subcommand");
     }
-    let param = String::from_utf8_lossy(&args[2]).to_ascii_lowercase();
     let mut items = Vec::new();
-    match param.as_str() {
-        "dir" => {
-            if let Some(d) = &state.config.dir {
+    for arg in &args[2..] {
+        let param = String::from_utf8_lossy(arg).to_ascii_lowercase();
+        match param.as_str() {
+            "dir" => {
                 items.push(RespValue::bulk_str("dir"));
-                items.push(RespValue::bulk_str(d));
+                items.push(RespValue::bulk_str(&state.config.dir));
             }
-        }
-        "dbfilename" => {
-            if let Some(f) = &state.config.dbfilename {
-                items.push(RespValue::bulk_str("dbfilename"));
-                items.push(RespValue::bulk_str(f));
+            "dbfilename" => {
+                if let Some(f) = &state.config.dbfilename {
+                    items.push(RespValue::bulk_str("dbfilename"));
+                    items.push(RespValue::bulk_str(f));
+                }
             }
+            "appendonly" => {
+                items.push(RespValue::bulk_str("appendonly"));
+                items.push(RespValue::bulk_str(&state.config.appendonly));
+            }
+            "appenddirname" => {
+                items.push(RespValue::bulk_str("appenddirname"));
+                items.push(RespValue::bulk_str(&state.config.appenddirname));
+            }
+            "appendfilename" => {
+                items.push(RespValue::bulk_str("appendfilename"));
+                items.push(RespValue::bulk_str(&state.config.appendfilename));
+            }
+            "appendfsync" => {
+                items.push(RespValue::bulk_str("appendfsync"));
+                items.push(RespValue::bulk_str(&state.config.appendfsync));
+            }
+            _ => {}
         }
-        _ => {}
     }
     RespValue::Array(items)
 }

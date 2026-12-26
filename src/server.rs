@@ -5,13 +5,14 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use crate::aof;
 use crate::command::{execute_command, CommandOutcome, SharedState};
 use crate::config::{Config, Role};
 use crate::rdb;
 use crate::replication;
 use crate::resp::{self, RespValue};
 
-/// Bind the server, load any configured RDB snapshot, start replica sync if configured,
+/// Bind the server, initialize AOF or load RDB snapshot, start replica sync if configured,
 /// and return `(TcpListener, SocketAddr, Arc<SharedState>)`.
 pub fn bind_server(config: Config) -> io::Result<(TcpListener, SocketAddr, Arc<SharedState>)> {
     let addr = format!("{}:{}", config.host, config.port);
@@ -21,9 +22,28 @@ pub fn bind_server(config: Config) -> io::Result<(TcpListener, SocketAddr, Arc<S
     let mut cfg = config;
     cfg.port = local_addr.port();
 
-    let state = Arc::new(SharedState::new(cfg.clone()));
+    let (aof_writer, replay_files) = match aof::AofWriter::init(&cfg) {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("warning: AOF init failed: {e}");
+            (aof::AofWriter::disabled(), Vec::new())
+        }
+    };
 
-    if let Some(rdb_path) = cfg.rdb_path() {
+    let state = Arc::new(SharedState::new_with_aof(cfg.clone(), aof_writer));
+
+    if !replay_files.is_empty() {
+        for path in replay_files {
+            match aof::read_aof_commands(&path) {
+                Ok(commands) => {
+                    for args in commands {
+                        let _ = execute_command(&args, &state, false);
+                    }
+                }
+                Err(e) => eprintln!("warning: AOF replay failed for {}: {e}", path.display()),
+            }
+        }
+    } else if let Some(rdb_path) = cfg.rdb_path() {
         if let Err(e) = rdb::load_rdb_file(&rdb_path, &state.store) {
             eprintln!("warning: failed to load RDB {}: {e}", rdb_path.display());
         }

@@ -108,7 +108,7 @@ fn rdb_persistence_and_config_get() {
 
     let mut cfg = Config::default();
     cfg.port = 0;
-    cfg.dir = Some(dir.to_string_lossy().into_owned());
+    cfg.dir = dir.to_string_lossy().into_owned();
     cfg.dbfilename = Some(dbfile.to_string());
     let addr = spawn_test_server(cfg);
 
@@ -545,4 +545,82 @@ fn optimistic_locking_watch_unwatch_and_exec() {
         RespValue::Array(vec![RespValue::ok()])
     );
     assert_eq!(c1.send(&["GET", "k1"]), RespValue::bulk_str("80"));
+}
+
+#[test]
+fn aof_persistence_full_lifecycle() {
+    let dir = std::env::temp_dir().join(format!("redis_aof_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Default AOF options via CONFIG GET
+    let mut default_cfg = Config::default();
+    default_cfg.port = 0;
+    let addr0 = spawn_test_server(default_cfg);
+    let mut c0 = TestClient::connect(addr0);
+    match c0.send(&["CONFIG", "GET", "dir"]) {
+        RespValue::Array(items) => assert_eq!(items.len(), 2),
+        other => panic!("expected 2-element array for dir, got {other:?}"),
+    }
+    assert_eq!(
+        c0.send(&["CONFIG", "GET", "appendonly"]),
+        RespValue::Array(vec![
+            RespValue::bulk_str("appendonly"),
+            RespValue::bulk_str("no"),
+        ])
+    );
+    assert_eq!(
+        c0.send(&["CONFIG", "GET", "appenddirname"]),
+        RespValue::Array(vec![
+            RespValue::bulk_str("appenddirname"),
+            RespValue::bulk_str("appendonlydir"),
+        ])
+    );
+    assert_eq!(
+        c0.send(&["CONFIG", "GET", "appendfilename"]),
+        RespValue::Array(vec![
+            RespValue::bulk_str("appendfilename"),
+            RespValue::bulk_str("appendonly.aof"),
+        ])
+    );
+
+    // 2. Enable AOF, write commands, filter read commands
+    let mut cfg1 = Config::default();
+    cfg1.port = 0;
+    cfg1.dir = dir.to_string_lossy().into_owned();
+    cfg1.appendonly = "yes".to_string();
+    let addr1 = spawn_test_server(cfg1);
+    let mut c1 = TestClient::connect(addr1);
+
+    assert_eq!(c1.send(&["SET", "aof_k1", "v1"]), RespValue::ok());
+    assert_eq!(c1.send(&["GET", "aof_k1"]), RespValue::bulk_str("v1"));
+    assert_eq!(c1.send(&["PING"]), RespValue::pong());
+    assert_eq!(c1.send(&["SET", "aof_k2", "v2"]), RespValue::ok());
+    assert_eq!(c1.send(&["RPUSH", "aof_list", "x", "y"]), RespValue::Integer(2));
+
+    let aof_dir = dir.join("appendonlydir");
+    let manifest = std::fs::read_to_string(aof_dir.join("appendonly.aof.manifest")).unwrap();
+    assert_eq!(manifest, "file appendonly.aof.1.incr.aof seq 1 type i\n");
+    let aof_content = std::fs::read_to_string(aof_dir.join("appendonly.aof.1.incr.aof")).unwrap();
+    assert!(aof_content.contains("aof_k1"));
+    assert!(aof_content.contains("aof_k2"));
+    assert!(!aof_content.contains("GET"));
+    assert!(!aof_content.contains("PING"));
+
+    // 3. Restart a fresh server on the same dir and verify replay!
+    let mut cfg2 = Config::default();
+    cfg2.port = 0;
+    cfg2.dir = dir.to_string_lossy().into_owned();
+    cfg2.appendonly = "yes".to_string();
+    let addr2 = spawn_test_server(cfg2);
+    let mut c2 = TestClient::connect(addr2);
+
+    assert_eq!(c2.send(&["GET", "aof_k1"]), RespValue::bulk_str("v1"));
+    assert_eq!(c2.send(&["GET", "aof_k2"]), RespValue::bulk_str("v2"));
+    assert_eq!(
+        c2.send(&["LRANGE", "aof_list", "0", "-1"]),
+        RespValue::Array(vec![RespValue::bulk_str("x"), RespValue::bulk_str("y")])
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
