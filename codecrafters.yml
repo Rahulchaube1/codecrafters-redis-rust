@@ -1,0 +1,6 @@
+# Set this to true if you want debug logs.
+debug: false
+
+# Use this to change the Rust version used to run your code
+# on CodeCrafters.
+buildpack: rust-1.80
