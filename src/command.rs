@@ -50,7 +50,17 @@ pub enum CommandOutcome {
 pub fn is_write_command(cmd_upper: &[u8]) -> bool {
     matches!(
         cmd_upper,
-        b"SET" | b"INCR" | b"RPUSH" | b"LPUSH" | b"LPOP" | b"XADD" | b"ZADD" | b"ZREM" | b"GEOADD"
+        b"SET"
+            | b"INCR"
+            | b"RPUSH"
+            | b"LPUSH"
+            | b"LPOP"
+            | b"XADD"
+            | b"ZADD"
+            | b"ZREM"
+            | b"GEOADD"
+            | b"SETBIT"
+            | b"BITOP"
     )
 }
 
@@ -136,6 +146,12 @@ pub fn execute_command(
 
         // Optimistic Locking (when queued inside MULTI)
         b"UNWATCH" => RespValue::ok(),
+
+        // Bitmaps
+        b"SETBIT" => handle_setbit(args, state),
+        b"GETBIT" => handle_getbit(args, state),
+        b"BITCOUNT" => handle_bitcount(args, state),
+        b"BITOP" => handle_bitop(args, state),
 
         other => RespValue::error(format!(
             "ERR unknown command '{}'",
@@ -792,6 +808,84 @@ fn handle_acl(args: &[Vec<u8>], state: &SharedState) -> RespValue {
             }
         }
         _ => RespValue::error("ERR unknown ACL subcommand"),
+    }
+}
+
+fn handle_setbit(args: &[Vec<u8>], state: &SharedState) -> RespValue {
+    if args.len() != 4 {
+        return RespValue::error("ERR wrong number of arguments for 'setbit' command");
+    }
+    let offset = match parse_i64(&args[2]) {
+        Ok(n) if n >= 0 => n as usize,
+        _ => return RespValue::error("ERR bit offset is not an integer or out of range"),
+    };
+    let bit = match parse_i64(&args[3]) {
+        Ok(0) => 0u8,
+        Ok(1) => 1u8,
+        _ => return RespValue::error("ERR bit is not an integer or out of range"),
+    };
+    match state.store.setbit(args[1].clone(), offset, bit) {
+        Ok(old) => RespValue::Integer(old),
+        Err(e) => RespValue::error(e),
+    }
+}
+
+fn handle_getbit(args: &[Vec<u8>], state: &SharedState) -> RespValue {
+    if args.len() != 3 {
+        return RespValue::error("ERR wrong number of arguments for 'getbit' command");
+    }
+    let offset = match parse_i64(&args[2]) {
+        Ok(n) if n >= 0 => n as usize,
+        _ => return RespValue::error("ERR bit offset is not an integer or out of range"),
+    };
+    match state.store.getbit(&args[1], offset) {
+        Ok(b) => RespValue::Integer(b),
+        Err(e) => RespValue::error(e),
+    }
+}
+
+fn handle_bitcount(args: &[Vec<u8>], state: &SharedState) -> RespValue {
+    let range = match args.len() {
+        2 => None,
+        4 | 5 => {
+            let Ok(start) = parse_i64(&args[2]) else {
+                return RespValue::error("ERR value is not an integer or out of range");
+            };
+            let Ok(stop) = parse_i64(&args[3]) else {
+                return RespValue::error("ERR value is not an integer or out of range");
+            };
+            let is_bit = if args.len() == 5 {
+                if args[4].eq_ignore_ascii_case(b"BIT") {
+                    true
+                } else if args[4].eq_ignore_ascii_case(b"BYTE") {
+                    false
+                } else {
+                    return RespValue::error("ERR syntax error");
+                }
+            } else {
+                false
+            };
+            Some((start, stop, is_bit))
+        }
+        _ => return RespValue::error("ERR syntax error"),
+    };
+    match state.store.bitcount(&args[1], range) {
+        Ok(n) => RespValue::Integer(n),
+        Err(e) => RespValue::error(e),
+    }
+}
+
+fn handle_bitop(args: &[Vec<u8>], state: &SharedState) -> RespValue {
+    if args.len() < 4 {
+        return RespValue::error("ERR wrong number of arguments for 'bitop' command");
+    }
+    let op = args[1].to_ascii_uppercase();
+    if op == b"NOT" && args.len() != 4 {
+        return RespValue::error("ERR BITOP NOT must be called with a single source key.");
+    }
+    match state.store.bitop(&op, args[2].clone(), &args[3..]) {
+        Ok(len) => RespValue::Integer(len as i64),
+        Err(e) => RespValue::error(e),
     }
 }
 

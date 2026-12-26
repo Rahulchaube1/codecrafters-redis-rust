@@ -624,3 +624,51 @@ fn aof_persistence_full_lifecycle() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bitmaps_full_operations() {
+    let mut cfg = Config::default();
+    cfg.port = 0;
+    let addr = spawn_test_server(cfg);
+
+    let mut c = TestClient::connect(addr);
+
+    // SETBIT / GETBIT / grow bitmap
+    assert_eq!(c.send(&["SETBIT", "bm", "7", "1"]), RespValue::Integer(0));
+    assert_eq!(c.send(&["GETBIT", "bm", "7"]), RespValue::Integer(1));
+    assert_eq!(c.send(&["GETBIT", "bm", "0"]), RespValue::Integer(0));
+    assert_eq!(c.send(&["GETBIT", "bm", "100"]), RespValue::Integer(0));
+    assert_eq!(c.send(&["SETBIT", "bm", "7", "0"]), RespValue::Integer(1));
+    assert_eq!(c.send(&["GETBIT", "bm", "7"]), RespValue::Integer(0));
+
+    // Read a string as bits ('a' = 0x61 = 01100001)
+    assert_eq!(c.send(&["SET", "letter", "a"]), RespValue::ok());
+    assert_eq!(c.send(&["GETBIT", "letter", "0"]), RespValue::Integer(0));
+    assert_eq!(c.send(&["GETBIT", "letter", "1"]), RespValue::Integer(1));
+    assert_eq!(c.send(&["GETBIT", "letter", "2"]), RespValue::Integer(1));
+    assert_eq!(c.send(&["GETBIT", "letter", "7"]), RespValue::Integer(1));
+    assert_eq!(c.send(&["BITCOUNT", "letter"]), RespValue::Integer(3));
+
+    // Read bits as a string: build 'A' (0x41 = 01000001 -> bits 1 and 7)
+    assert_eq!(c.send(&["SETBIT", "cap_a", "1", "1"]), RespValue::Integer(0));
+    assert_eq!(c.send(&["SETBIT", "cap_a", "7", "1"]), RespValue::Integer(0));
+    assert_eq!(c.send(&["GET", "cap_a"]), RespValue::bulk_str("A"));
+
+    // BITOP AND & OR including different lengths
+    // 'a' (0x61) & 'A' (0x41) = 0x41 ('A'); 'a' | 'A' = 0x61 ('a')
+    assert_eq!(c.send(&["SET", "s1", "ab"]), RespValue::ok());
+    assert_eq!(c.send(&["SET", "s2", "A"]), RespValue::ok());
+    assert_eq!(
+        c.send(&["BITOP", "AND", "and_res", "s1", "s2"]),
+        RespValue::Integer(2)
+    );
+    assert_eq!(
+        c.send(&["GET", "and_res"]),
+        RespValue::BulkString(vec![b'A', 0x00])
+    );
+    assert_eq!(
+        c.send(&["BITOP", "OR", "or_res", "s1", "s2"]),
+        RespValue::Integer(2)
+    );
+    assert_eq!(c.send(&["GET", "or_res"]), RespValue::bulk_str("ab"));
+}

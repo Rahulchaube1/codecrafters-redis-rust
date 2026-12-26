@@ -935,6 +935,207 @@ impl Store {
             ),
         }
     }
+
+    // ------------------------------------------------------------------
+    // Bitmap operations (backed directly by String bytes, MSB-first)
+    // ------------------------------------------------------------------
+
+    pub fn setbit(&self, key: Vec<u8>, offset: usize, bit: u8) -> Result<i64, String> {
+        let mut inner = self.inner.lock().unwrap();
+        let byte_idx = offset / 8;
+        let mask = 1u8 << (7 - (offset % 8));
+
+        let old_bit = match inner.get_live_mut(&key) {
+            None => {
+                let mut bytes = vec![0u8; byte_idx + 1];
+                if bit == 1 {
+                    bytes[byte_idx] |= mask;
+                }
+                inner.entries.insert(
+                    key.clone(),
+                    Entry {
+                        value: Value::String(bytes),
+                        expires_at_ms: None,
+                    },
+                );
+                0
+            }
+            Some(Value::String(bytes)) => {
+                if bytes.len() <= byte_idx {
+                    bytes.resize(byte_idx + 1, 0);
+                }
+                let old = if (bytes[byte_idx] & mask) != 0 { 1 } else { 0 };
+                if bit == 1 {
+                    bytes[byte_idx] |= mask;
+                } else {
+                    bytes[byte_idx] &= !mask;
+                }
+                old
+            }
+            Some(_) => {
+                return Err(
+                    "WRONGTYPE Operation against a key holding the wrong kind of value".to_string(),
+                )
+            }
+        };
+        inner.touch_key(&key);
+        Ok(old_bit)
+    }
+
+    pub fn getbit(&self, key: &[u8], offset: usize) -> Result<i64, String> {
+        let mut inner = self.inner.lock().unwrap();
+        let byte_idx = offset / 8;
+        let mask = 1u8 << (7 - (offset % 8));
+
+        match inner.get_live(key) {
+            None => Ok(0),
+            Some(Value::String(bytes)) => {
+                if byte_idx >= bytes.len() {
+                    Ok(0)
+                } else {
+                    Ok(if (bytes[byte_idx] & mask) != 0 { 1 } else { 0 })
+                }
+            }
+            Some(_) => Err(
+                "WRONGTYPE Operation against a key holding the wrong kind of value".to_string(),
+            ),
+        }
+    }
+
+    pub fn bitcount(
+        &self,
+        key: &[u8],
+        range: Option<(i64, i64, bool)>,
+    ) -> Result<i64, String> {
+        let mut inner = self.inner.lock().unwrap();
+        let bytes = match inner.get_live(key) {
+            None => return Ok(0),
+            Some(Value::String(b)) => b,
+            Some(_) => {
+                return Err(
+                    "WRONGTYPE Operation against a key holding the wrong kind of value".to_string(),
+                )
+            }
+        };
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+
+        let Some((start, stop, is_bit)) = range else {
+            let total: u32 = bytes.iter().map(|b| b.count_ones()).sum();
+            return Ok(total as i64);
+        };
+
+        if !is_bit {
+            let len = bytes.len() as i64;
+            let s = normalize_index(start, len);
+            let e = normalize_index(stop, len);
+            if s > e || s >= len {
+                return Ok(0);
+            }
+            let e = e.min(len - 1);
+            let total: u32 = bytes[s as usize..=e as usize]
+                .iter()
+                .map(|b| b.count_ones())
+                .sum();
+            Ok(total as i64)
+        } else {
+            let total_bits = (bytes.len() * 8) as i64;
+            let s = normalize_index(start, total_bits);
+            let e = normalize_index(stop, total_bits);
+            if s > e || s >= total_bits {
+                return Ok(0);
+            }
+            let e = e.min(total_bits - 1);
+            let mut count = 0i64;
+            for bit_idx in s..=e {
+                let byte_i = (bit_idx / 8) as usize;
+                let mask = 1u8 << (7 - (bit_idx % 8));
+                if (bytes[byte_i] & mask) != 0 {
+                    count += 1;
+                }
+            }
+            Ok(count)
+        }
+    }
+
+    pub fn bitop(
+        &self,
+        op: &[u8],
+        dest: Vec<u8>,
+        src_keys: &[Vec<u8>],
+    ) -> Result<usize, String> {
+        let mut inner = self.inner.lock().unwrap();
+        let mut sources: Vec<Vec<u8>> = Vec::with_capacity(src_keys.len());
+        for k in src_keys {
+            match inner.get_live(k) {
+                None => sources.push(Vec::new()),
+                Some(Value::String(b)) => sources.push(b.clone()),
+                Some(_) => {
+                    return Err(
+                        "WRONGTYPE Operation against a key holding the wrong kind of value"
+                            .to_string(),
+                    )
+                }
+            }
+        }
+
+        let max_len = sources.iter().map(|s| s.len()).max().unwrap_or(0);
+        if max_len == 0 {
+            if inner.entries.remove(&dest).is_some() {
+                inner.touch_key(&dest);
+            }
+            return Ok(0);
+        }
+
+        let mut out = vec![0u8; max_len];
+        match op {
+            b"AND" => {
+                for i in 0..max_len {
+                    let mut acc = 0xFFu8;
+                    for s in &sources {
+                        acc &= s.get(i).copied().unwrap_or(0);
+                    }
+                    out[i] = acc;
+                }
+            }
+            b"OR" => {
+                for i in 0..max_len {
+                    let mut acc = 0x00u8;
+                    for s in &sources {
+                        acc |= s.get(i).copied().unwrap_or(0);
+                    }
+                    out[i] = acc;
+                }
+            }
+            b"XOR" => {
+                for i in 0..max_len {
+                    let mut acc = 0x00u8;
+                    for s in &sources {
+                        acc ^= s.get(i).copied().unwrap_or(0);
+                    }
+                    out[i] = acc;
+                }
+            }
+            b"NOT" => {
+                for i in 0..max_len {
+                    out[i] = !sources[0].get(i).copied().unwrap_or(0);
+                }
+            }
+            _ => return Err("ERR syntax error".to_string()),
+        }
+
+        let len = out.len();
+        inner.touch_key(&dest);
+        inner.entries.insert(
+            dest,
+            Entry {
+                value: Value::String(out),
+                expires_at_ms: None,
+            },
+        );
+        Ok(len)
+    }
 }
 
 fn try_pop_front(inner: &mut StoreInner, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
