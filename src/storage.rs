@@ -886,6 +886,21 @@ impl Store {
         }
         Ok(removed)
     }
+
+    pub fn zall(&self, key: &[u8]) -> Result<Vec<(f64, Vec<u8>)>, String> {
+        let mut inner = self.inner.lock().unwrap();
+        match inner.get_live(key) {
+            None => Ok(Vec::new()),
+            Some(Value::ZSet(zset)) => Ok(zset
+                .ordered
+                .iter()
+                .map(|(score, member)| (score.0, member.clone()))
+                .collect()),
+            Some(_) => Err(
+                "WRONGTYPE Operation against a key holding the wrong kind of value".to_string(),
+            ),
+        }
+    }
 }
 
 fn try_pop_front(inner: &mut StoreInner, key: &[u8]) -> Result<Option<Vec<u8>>, String> {

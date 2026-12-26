@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::acl::AclManager;
 use crate::config::{Config, Role};
+use crate::geo;
 use crate::rdb::EMPTY_RDB;
 use crate::replication::ReplicationManager;
 use crate::resp::RespValue;
@@ -13,6 +15,7 @@ pub struct SharedState {
     pub store: Store,
     pub replication: ReplicationManager,
     pub pubsub: PubSubBroker,
+    pub acl: AclManager,
 }
 
 impl SharedState {
@@ -22,6 +25,7 @@ impl SharedState {
             store: Store::new(),
             replication: ReplicationManager::new(),
             pubsub: PubSubBroker::new(),
+            acl: AclManager::new(),
         }
     }
 }
@@ -39,7 +43,7 @@ pub enum CommandOutcome {
 pub fn is_write_command(cmd_upper: &[u8]) -> bool {
     matches!(
         cmd_upper,
-        b"SET" | b"INCR" | b"RPUSH" | b"LPUSH" | b"LPOP" | b"XADD" | b"ZADD" | b"ZREM"
+        b"SET" | b"INCR" | b"RPUSH" | b"LPUSH" | b"LPOP" | b"XADD" | b"ZADD" | b"ZREM" | b"GEOADD"
     )
 }
 
@@ -113,6 +117,15 @@ pub fn execute_command(
         b"ZCARD" => handle_zcard(args, state),
         b"ZSCORE" => handle_zscore(args, state),
         b"ZREM" => handle_zrem(args, state),
+
+        // Geospatial
+        b"GEOADD" => handle_geoadd(args, state),
+        b"GEOPOS" => handle_geopos(args, state),
+        b"GEODIST" => handle_geodist(args, state),
+        b"GEOSEARCH" => handle_geosearch(args, state),
+
+        // ACL
+        b"ACL" => handle_acl(args, state),
 
         other => RespValue::error(format!(
             "ERR unknown command '{}'",
@@ -572,6 +585,188 @@ fn handle_zrem(args: &[Vec<u8>], state: &SharedState) -> RespValue {
     match state.store.zrem(&args[1], &args[2..]) {
         Ok(n) => RespValue::Integer(n as i64),
         Err(e) => RespValue::error(e),
+    }
+}
+
+fn handle_geoadd(args: &[Vec<u8>], state: &SharedState) -> RespValue {
+    if args.len() < 5 || (args.len() - 2) % 3 != 0 {
+        return RespValue::error("ERR wrong number of arguments for 'geoadd' command");
+    }
+    let mut items = Vec::with_capacity((args.len() - 2) / 3);
+    let mut i = 2;
+    while i < args.len() {
+        let Ok(lon) = parse_f64(&args[i]) else {
+            return RespValue::error("ERR value is not a valid float");
+        };
+        let Ok(lat) = parse_f64(&args[i + 1]) else {
+            return RespValue::error("ERR value is not a valid float");
+        };
+        if let Err(e) = geo::validate_coords(lon, lat) {
+            return RespValue::error(e);
+        }
+        let hash = geo::encode_geohash(lon, lat);
+        items.push((hash as f64, args[i + 2].clone()));
+        i += 3;
+    }
+    match state.store.zadd(args[1].clone(), items) {
+        Ok(added) => RespValue::Integer(added as i64),
+        Err(e) => RespValue::error(e),
+    }
+}
+
+fn handle_geopos(args: &[Vec<u8>], state: &SharedState) -> RespValue {
+    if args.len() < 2 {
+        return RespValue::error("ERR wrong number of arguments for 'geopos' command");
+    }
+    let mut out = Vec::with_capacity(args.len() - 2);
+    for member in &args[2..] {
+        match state.store.zscore(&args[1], member) {
+            Ok(Some(score)) => {
+                let (lon, lat) = geo::decode_geohash(score as u64);
+                out.push(RespValue::Array(vec![
+                    RespValue::bulk_str(&lon.to_string()),
+                    RespValue::bulk_str(&lat.to_string()),
+                ]));
+            }
+            Ok(None) => out.push(RespValue::NullArray),
+            Err(e) => return RespValue::error(e),
+        }
+    }
+    RespValue::Array(out)
+}
+
+fn handle_geodist(args: &[Vec<u8>], state: &SharedState) -> RespValue {
+    if args.len() < 4 || args.len() > 5 {
+        return RespValue::error("ERR wrong number of arguments for 'geodist' command");
+    }
+    let unit_meters = if args.len() == 5 {
+        match geo::unit_to_meters(&args[4]) {
+            Ok(m) => m,
+            Err(e) => return RespValue::error(e),
+        }
+    } else {
+        1.0
+    };
+    let s1 = match state.store.zscore(&args[1], &args[2]) {
+        Ok(Some(s)) => s,
+        Ok(None) => return RespValue::NullBulkString,
+        Err(e) => return RespValue::error(e),
+    };
+    let s2 = match state.store.zscore(&args[1], &args[3]) {
+        Ok(Some(s)) => s,
+        Ok(None) => return RespValue::NullBulkString,
+        Err(e) => return RespValue::error(e),
+    };
+    let (lon1, lat1) = geo::decode_geohash(s1 as u64);
+    let (lon2, lat2) = geo::decode_geohash(s2 as u64);
+    let dist = geo::haversine_meters(lon1, lat1, lon2, lat2) / unit_meters;
+    RespValue::bulk_str(&format!("{dist:.4}"))
+}
+
+fn handle_geosearch(args: &[Vec<u8>], state: &SharedState) -> RespValue {
+    // GEOSEARCH key FROMLONLAT lon lat BYRADIUS radius unit
+    if args.len() < 8 {
+        return RespValue::error("ERR wrong number of arguments for 'geosearch' command");
+    }
+    let mut i = 2;
+    let mut origin: Option<(f64, f64)> = None;
+    let mut radius_m: Option<f64> = None;
+
+    while i < args.len() {
+        let tok = args[i].to_ascii_uppercase();
+        match tok.as_slice() {
+            b"FROMLONLAT" => {
+                if i + 2 >= args.len() {
+                    return RespValue::error("ERR syntax error");
+                }
+                let (Ok(lon), Ok(lat)) = (parse_f64(&args[i + 1]), parse_f64(&args[i + 2])) else {
+                    return RespValue::error("ERR value is not a valid float");
+                };
+                if let Err(e) = geo::validate_coords(lon, lat) {
+                    return RespValue::error(e);
+                }
+                origin = Some((lon, lat));
+                i += 3;
+            }
+            b"BYRADIUS" => {
+                if i + 2 >= args.len() {
+                    return RespValue::error("ERR syntax error");
+                }
+                let Ok(r) = parse_f64(&args[i + 1]) else {
+                    return RespValue::error("ERR value is not a valid float");
+                };
+                let unit_m = match geo::unit_to_meters(&args[i + 2]) {
+                    Ok(m) => m,
+                    Err(e) => return RespValue::error(e),
+                };
+                radius_m = Some(r * unit_m);
+                i += 3;
+            }
+            _ => return RespValue::error("ERR syntax error"),
+        }
+    }
+
+    let (Some((lon0, lat0)), Some(max_dist)) = (origin, radius_m) else {
+        return RespValue::error("ERR syntax error");
+    };
+
+    let entries = match state.store.zall(&args[1]) {
+        Ok(e) => e,
+        Err(e) => return RespValue::error(e),
+    };
+    let mut matched = Vec::new();
+    for (score, member) in entries {
+        let (lon, lat) = geo::decode_geohash(score as u64);
+        if geo::haversine_meters(lon0, lat0, lon, lat) <= max_dist {
+            matched.push(RespValue::BulkString(member));
+        }
+    }
+    RespValue::Array(matched)
+}
+
+fn handle_acl(args: &[Vec<u8>], state: &SharedState) -> RespValue {
+    if args.len() < 2 {
+        return RespValue::error("ERR wrong number of arguments for 'acl' command");
+    }
+    let sub = args[1].to_ascii_uppercase();
+    match sub.as_slice() {
+        b"WHOAMI" => RespValue::bulk_str("default"),
+        b"GETUSER" => {
+            if args.len() != 3 {
+                return RespValue::error("ERR wrong number of arguments for 'acl|getuser' command");
+            }
+            let username = String::from_utf8_lossy(&args[2]);
+            let Some(user) = state.acl.get_user(&username) else {
+                return RespValue::NullBulkString;
+            };
+            let flags = user
+                .flags()
+                .into_iter()
+                .map(RespValue::bulk_str)
+                .collect();
+            let passwords = user
+                .passwords
+                .iter()
+                .map(|p| RespValue::bulk_str(p))
+                .collect();
+            RespValue::Array(vec![
+                RespValue::bulk_str("flags"),
+                RespValue::Array(flags),
+                RespValue::bulk_str("passwords"),
+                RespValue::Array(passwords),
+            ])
+        }
+        b"SETUSER" => {
+            if args.len() < 3 {
+                return RespValue::error("ERR wrong number of arguments for 'acl|setuser' command");
+            }
+            let username = String::from_utf8_lossy(&args[2]);
+            match state.acl.set_user(&username, &args[3..]) {
+                Ok(()) => RespValue::ok(),
+                Err(e) => RespValue::error(e),
+            }
+        }
+        _ => RespValue::error("ERR unknown ACL subcommand"),
     }
 }
 

@@ -370,3 +370,108 @@ fn sorted_sets_full_operations() {
     assert_eq!(c.send(&["ZREM", "lb", "bob"]), RespValue::Integer(1));
     assert_eq!(c.send(&["ZCARD", "lb"]), RespValue::Integer(2));
 }
+
+#[test]
+fn geospatial_full_operations() {
+    let mut cfg = Config::default();
+    cfg.port = 0;
+    let addr = spawn_test_server(cfg);
+
+    let mut c = TestClient::connect(addr);
+    // Reject invalid coordinates
+    assert!(matches!(
+        c.send(&["GEOADD", "places", "200", "48", "bad"]),
+        RespValue::Error(_)
+    ));
+
+    // Add Munich and Paris
+    assert_eq!(
+        c.send(&["GEOADD", "places", "11.5030378", "48.164271", "Munich"]),
+        RespValue::Integer(1)
+    );
+    assert_eq!(
+        c.send(&["GEOADD", "places", "2.2944692", "48.8584625", "Paris"]),
+        RespValue::Integer(1)
+    );
+
+    // Underlying ZSCORE stores the exact 52-bit geohash
+    assert_eq!(
+        c.send(&["ZSCORE", "places", "Paris"]),
+        RespValue::bulk_str("3663832614298053")
+    );
+
+    // GEOPOS returns [lon, lat] for existing members and NullArray for missing
+    match c.send(&["GEOPOS", "places", "Paris", "Unknown"]) {
+        RespValue::Array(items) => {
+            assert_eq!(items.len(), 2);
+            assert!(matches!(items[0], RespValue::Array(_)));
+            assert_eq!(items[1], RespValue::NullArray);
+        }
+        other => panic!("expected array, got {other:?}"),
+    }
+
+    // GEODIST in km (~684 km)
+    match c.send(&["GEODIST", "places", "Munich", "Paris", "km"]) {
+        RespValue::BulkString(b) => {
+            let km: f64 = String::from_utf8(b).unwrap().parse().unwrap();
+            assert!((km - 684.0).abs() < 5.0, "unexpected distance: {km}");
+        }
+        other => panic!("expected bulk string, got {other:?}"),
+    }
+
+    // GEOSEARCH within 100 km of Paris finds only Paris
+    assert_eq!(
+        c.send(&[
+            "GEOSEARCH",
+            "places",
+            "FROMLONLAT",
+            "2.3",
+            "48.85",
+            "BYRADIUS",
+            "100",
+            "km"
+        ]),
+        RespValue::Array(vec![RespValue::bulk_str("Paris")])
+    );
+}
+
+#[test]
+fn acl_and_auth_enforcement() {
+    let mut cfg = Config::default();
+    cfg.port = 0;
+    let addr = spawn_test_server(cfg);
+
+    let mut admin = TestClient::connect(addr);
+    assert_eq!(admin.send(&["ACL", "WHOAMI"]), RespValue::bulk_str("default"));
+
+    // Initially default user has nopass flag
+    assert_eq!(
+        admin.send(&["ACL", "GETUSER", "default"]),
+        RespValue::Array(vec![
+            RespValue::bulk_str("flags"),
+            RespValue::Array(vec![RespValue::bulk_str("nopass")]),
+            RespValue::bulk_str("passwords"),
+            RespValue::Array(vec![]),
+        ])
+    );
+
+    // Set password on default user
+    assert_eq!(
+        admin.send(&["ACL", "SETUSER", "default", ">topsecret"]),
+        RespValue::ok()
+    );
+
+    // New connection must authenticate before running commands
+    let mut c2 = TestClient::connect(addr);
+    assert_eq!(
+        c2.send(&["PING"]),
+        RespValue::error("NOAUTH Authentication required.")
+    );
+    assert!(matches!(
+        c2.send(&["AUTH", "default", "wrong"]),
+        RespValue::Error(_)
+    ));
+    assert_eq!(c2.send(&["AUTH", "default", "topsecret"]), RespValue::ok());
+    assert_eq!(c2.send(&["PING"]), RespValue::pong());
+    assert_eq!(c2.send(&["ACL", "WHOAMI"]), RespValue::bulk_str("default"));
+}

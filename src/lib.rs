@@ -1,5 +1,7 @@
+pub mod acl;
 pub mod command;
 pub mod config;
+pub mod geo;
 pub mod rdb;
 pub mod replication;
 pub mod resp;

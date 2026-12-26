@@ -76,6 +76,13 @@ fn handle_client(stream: TcpStream, state: Arc<SharedState>) {
     let writer = Arc::new(Mutex::new(write_stream));
     let mut reader = BufReader::new(stream);
 
+    // Per-connection authentication state
+    let mut authenticated_user: Option<String> = if state.acl.default_user_is_nopass() {
+        Some("default".to_string())
+    } else {
+        None
+    };
+
     // Per-connection transaction state
     let mut in_tx = false;
     let mut tx_queue: Vec<Vec<Vec<u8>>> = Vec::new();
@@ -96,6 +103,60 @@ fn handle_client(stream: TcpStream, state: Arc<SharedState>) {
         };
 
         let cmd = args[0].to_ascii_uppercase();
+
+        // ------------------------------------------------------------------
+        // Authentication (AUTH & NOAUTH gating)
+        // ------------------------------------------------------------------
+        if cmd == b"AUTH" {
+            let reply = match args.len() {
+                2 => {
+                    if state.acl.authenticate("default", &args[1]) {
+                        authenticated_user = Some("default".to_string());
+                        RespValue::ok()
+                    } else {
+                        RespValue::error(
+                            "WRONGPASS invalid username-password pair or user is disabled.",
+                        )
+                    }
+                }
+                3 => {
+                    let user = String::from_utf8_lossy(&args[1]).into_owned();
+                    if state.acl.authenticate(&user, &args[2]) {
+                        authenticated_user = Some(user);
+                        RespValue::ok()
+                    } else {
+                        RespValue::error(
+                            "WRONGPASS invalid username-password pair or user is disabled.",
+                        )
+                    }
+                }
+                _ => RespValue::error("ERR wrong number of arguments for 'auth' command"),
+            };
+            if write_resp(&writer, &reply).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        if authenticated_user.is_none() {
+            if write_resp(&writer, &RespValue::error("NOAUTH Authentication required.")).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        if cmd == b"ACL"
+            && args.len() == 2
+            && args[1].eq_ignore_ascii_case(b"WHOAMI")
+            && !in_tx
+            && subscribed_channels.is_empty()
+        {
+            let who = authenticated_user.as_deref().unwrap_or("default");
+            if write_resp(&writer, &RespValue::bulk_str(who)).is_err() {
+                break;
+            }
+            continue;
+        }
 
         // ------------------------------------------------------------------
         // Subscribed mode (Pub/Sub)
