@@ -475,3 +475,74 @@ fn acl_and_auth_enforcement() {
     assert_eq!(c2.send(&["PING"]), RespValue::pong());
     assert_eq!(c2.send(&["ACL", "WHOAMI"]), RespValue::bulk_str("default"));
 }
+
+#[test]
+fn optimistic_locking_watch_unwatch_and_exec() {
+    let mut cfg = Config::default();
+    cfg.port = 0;
+    let addr = spawn_test_server(cfg);
+
+    let mut c1 = TestClient::connect(addr);
+    let mut c2 = TestClient::connect(addr);
+
+    // 1. Basic WATCH + EXEC succeeds when untouched
+    assert_eq!(c1.send(&["SET", "k1", "10"]), RespValue::ok());
+    assert_eq!(c1.send(&["WATCH", "k1"]), RespValue::ok());
+    assert_eq!(c1.send(&["MULTI"]), RespValue::ok());
+    // WATCH inside MULTI is rejected
+    assert_eq!(
+        c1.send(&["WATCH", "k1"]),
+        RespValue::error("ERR WATCH inside MULTI is not allowed")
+    );
+    assert_eq!(c1.send(&["SET", "k1", "20"]), RespValue::simple("QUEUED"));
+    assert_eq!(
+        c1.send(&["EXEC"]),
+        RespValue::Array(vec![RespValue::ok()])
+    );
+    assert_eq!(c1.send(&["GET", "k1"]), RespValue::bulk_str("20"));
+
+    // 2. Concurrent modification aborts EXEC with NullArray (*-1) and clears watch
+    assert_eq!(c1.send(&["WATCH", "k1", "missing_key"]), RespValue::ok());
+    assert_eq!(c1.send(&["MULTI"]), RespValue::ok());
+    assert_eq!(c1.send(&["SET", "k1", "30"]), RespValue::simple("QUEUED"));
+    // Another client modifies missing_key
+    assert_eq!(c2.send(&["SET", "missing_key", "created"]), RespValue::ok());
+    assert_eq!(c1.send(&["EXEC"]), RespValue::NullArray);
+    // Original value unchanged
+    assert_eq!(c1.send(&["GET", "k1"]), RespValue::bulk_str("20"));
+
+    // 3. Unwatched automatically after EXEC
+    assert_eq!(c1.send(&["MULTI"]), RespValue::ok());
+    assert_eq!(c1.send(&["SET", "k1", "40"]), RespValue::simple("QUEUED"));
+    assert_eq!(c2.send(&["SET", "k1", "35"]), RespValue::ok());
+    assert_eq!(
+        c1.send(&["EXEC"]),
+        RespValue::Array(vec![RespValue::ok()])
+    );
+    assert_eq!(c1.send(&["GET", "k1"]), RespValue::bulk_str("40"));
+
+    // 4. UNWATCH clears watches before MULTI
+    assert_eq!(c1.send(&["WATCH", "k1"]), RespValue::ok());
+    assert_eq!(c2.send(&["SET", "k1", "50"]), RespValue::ok());
+    assert_eq!(c1.send(&["UNWATCH"]), RespValue::ok());
+    assert_eq!(c1.send(&["MULTI"]), RespValue::ok());
+    assert_eq!(c1.send(&["SET", "k1", "60"]), RespValue::simple("QUEUED"));
+    assert_eq!(
+        c1.send(&["EXEC"]),
+        RespValue::Array(vec![RespValue::ok()])
+    );
+    assert_eq!(c1.send(&["GET", "k1"]), RespValue::bulk_str("60"));
+
+    // 5. DISCARD clears watches
+    assert_eq!(c1.send(&["WATCH", "k1"]), RespValue::ok());
+    assert_eq!(c1.send(&["MULTI"]), RespValue::ok());
+    assert_eq!(c1.send(&["DISCARD"]), RespValue::ok());
+    assert_eq!(c2.send(&["SET", "k1", "70"]), RespValue::ok());
+    assert_eq!(c1.send(&["MULTI"]), RespValue::ok());
+    assert_eq!(c1.send(&["SET", "k1", "80"]), RespValue::simple("QUEUED"));
+    assert_eq!(
+        c1.send(&["EXEC"]),
+        RespValue::Array(vec![RespValue::ok()])
+    );
+    assert_eq!(c1.send(&["GET", "k1"]), RespValue::bulk_str("80"));
+}

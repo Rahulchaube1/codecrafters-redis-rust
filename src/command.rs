@@ -127,6 +127,9 @@ pub fn execute_command(
         // ACL
         b"ACL" => handle_acl(args, state),
 
+        // Optimistic Locking (when queued inside MULTI)
+        b"UNWATCH" => RespValue::ok(),
+
         other => RespValue::error(format!(
             "ERR unknown command '{}'",
             String::from_utf8_lossy(other)

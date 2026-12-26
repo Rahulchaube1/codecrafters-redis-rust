@@ -200,12 +200,20 @@ impl Entry {
 #[derive(Default)]
 struct StoreInner {
     entries: HashMap<Vec<u8>, Entry>,
+    /// Monotonic per-key modification version for `WATCH` optimistic locking.
+    key_versions: HashMap<Vec<u8>, u64>,
+    next_version: u64,
     /// FIFO queue of waiting client ticket IDs per list key (for BLPOP fairness).
     list_waiters: HashMap<Vec<u8>, VecDeque<u64>>,
     next_waiter_id: u64,
 }
 
 impl StoreInner {
+    fn touch_key(&mut self, key: &[u8]) {
+        self.next_version += 1;
+        self.key_versions.insert(key.to_vec(), self.next_version);
+    }
+
     fn get_live(&mut self, key: &[u8]) -> Option<&Value> {
         let now = now_ms();
         let expired = self
@@ -215,6 +223,7 @@ impl StoreInner {
             .unwrap_or(false);
         if expired {
             self.entries.remove(key);
+            self.touch_key(key);
             return None;
         }
         self.entries.get(key).map(|e| &e.value)
@@ -229,6 +238,7 @@ impl StoreInner {
             .unwrap_or(false);
         if expired {
             self.entries.remove(key);
+            self.touch_key(key);
             return None;
         }
         self.entries.get_mut(key).map(|e| &mut e.value)
@@ -247,12 +257,21 @@ impl Store {
         Self::default()
     }
 
+    /// Return the current modification version of `key` (0 if never modified).
+    /// Also triggers lazy expiry check so an expired watched key bumps its version.
+    pub fn key_version(&self, key: &[u8]) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        let _ = inner.get_live(key);
+        inner.key_versions.get(key).copied().unwrap_or(0)
+    }
+
     // ------------------------------------------------------------------
     // String & Key operations
     // ------------------------------------------------------------------
 
     pub fn set(&self, key: Vec<u8>, val: Vec<u8>, expires_at_ms: Option<u64>) {
         let mut inner = self.inner.lock().unwrap();
+        inner.touch_key(&key);
         inner.entries.insert(
             key,
             Entry {
@@ -301,12 +320,13 @@ impl Store {
             .unwrap_or(false);
         if expired {
             inner.entries.remove(&key);
+            inner.touch_key(&key);
         }
 
-        match inner.entries.get_mut(&key) {
+        let res = match inner.entries.get_mut(&key) {
             None => {
                 inner.entries.insert(
-                    key,
+                    key.clone(),
                     Entry {
                         value: Value::String(b"1".to_vec()),
                         expires_at_ms: None,
@@ -329,7 +349,11 @@ impl Store {
                 }
                 _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value".to_string()),
             },
+        };
+        if res.is_ok() {
+            inner.touch_key(&key);
         }
+        res
     }
 
     // ------------------------------------------------------------------
@@ -346,7 +370,7 @@ impl Store {
                 }
                 let len = deque.len();
                 inner.entries.insert(
-                    key,
+                    key.clone(),
                     Entry {
                         value: Value::List(deque),
                         expires_at_ms: None,
@@ -366,6 +390,7 @@ impl Store {
                 )
             }
         };
+        inner.touch_key(&key);
         self.cvar.notify_all();
         Ok(new_len)
     }
@@ -380,7 +405,7 @@ impl Store {
                 }
                 let len = deque.len();
                 inner.entries.insert(
-                    key,
+                    key.clone(),
                     Entry {
                         value: Value::List(deque),
                         expires_at_ms: None,
@@ -400,6 +425,7 @@ impl Store {
                 )
             }
         };
+        inner.touch_key(&key);
         self.cvar.notify_all();
         Ok(new_len)
     }
@@ -464,6 +490,9 @@ impl Store {
         };
         if popped.1 {
             inner.entries.remove(key);
+        }
+        if !popped.0.is_empty() {
+            inner.touch_key(key);
         }
         Ok(popped.0)
     }
@@ -644,7 +673,7 @@ impl Store {
         match inner.get_live_mut(&key) {
             None => {
                 inner.entries.insert(
-                    key,
+                    key.clone(),
                     Entry {
                         value: Value::Stream(vec![StreamEntry { id: new_id, fields }]),
                         expires_at_ms: None,
@@ -656,6 +685,7 @@ impl Store {
             }
             Some(_) => unreachable!(),
         }
+        inner.touch_key(&key);
         self.cvar.notify_all();
         Ok(new_id)
     }
@@ -800,7 +830,7 @@ impl Store {
                     }
                 }
                 inner.entries.insert(
-                    key,
+                    key.clone(),
                     Entry {
                         value: Value::ZSet(zset),
                         expires_at_ms: None,
@@ -823,6 +853,7 @@ impl Store {
                 )
             }
         };
+        inner.touch_key(&key);
         Ok(added)
     }
 
@@ -884,6 +915,9 @@ impl Store {
         if empty {
             inner.entries.remove(key);
         }
+        if removed > 0 {
+            inner.touch_key(key);
+        }
         Ok(removed)
     }
 
@@ -919,6 +953,9 @@ fn try_pop_front(inner: &mut StoreInner, key: &[u8]) -> Result<Option<Vec<u8>>, 
     };
     if popped.1 {
         inner.entries.remove(key);
+    }
+    if popped.0.is_some() {
+        inner.touch_key(key);
     }
     Ok(popped.0)
 }

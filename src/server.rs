@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{self, Sender};
@@ -83,9 +83,10 @@ fn handle_client(stream: TcpStream, state: Arc<SharedState>) {
         None
     };
 
-    // Per-connection transaction state
+    // Per-connection transaction & optimistic locking state
     let mut in_tx = false;
     let mut tx_queue: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut watched_keys: HashMap<Vec<u8>, u64> = HashMap::new();
 
     // Per-connection Pub/Sub state
     let mut pubsub_client_id: Option<u64> = None;
@@ -260,9 +261,35 @@ fn handle_client(stream: TcpStream, state: Arc<SharedState>) {
         }
 
         // ------------------------------------------------------------------
-        // Transaction handling (MULTI / EXEC / DISCARD)
+        // Transaction & Optimistic Locking (WATCH / UNWATCH / MULTI / EXEC / DISCARD)
         // ------------------------------------------------------------------
         match cmd.as_slice() {
+            b"WATCH" => {
+                if in_tx {
+                    let _ = write_resp(
+                        &writer,
+                        &RespValue::error("ERR WATCH inside MULTI is not allowed"),
+                    );
+                } else if args.len() < 2 {
+                    let _ = write_resp(
+                        &writer,
+                        &RespValue::error("ERR wrong number of arguments for 'watch' command"),
+                    );
+                } else {
+                    for key in &args[1..] {
+                        watched_keys
+                            .entry(key.clone())
+                            .or_insert_with(|| state.store.key_version(key));
+                    }
+                    let _ = write_resp(&writer, &RespValue::ok());
+                }
+                continue;
+            }
+            b"UNWATCH" if !in_tx => {
+                watched_keys.clear();
+                let _ = write_resp(&writer, &RespValue::ok());
+                continue;
+            }
             b"MULTI" => {
                 if in_tx {
                     let _ = write_resp(
@@ -282,6 +309,7 @@ fn handle_client(stream: TcpStream, state: Arc<SharedState>) {
                 } else {
                     in_tx = false;
                     tx_queue.clear();
+                    watched_keys.clear();
                     let _ = write_resp(&writer, &RespValue::ok());
                 }
                 continue;
@@ -293,6 +321,18 @@ fn handle_client(stream: TcpStream, state: Arc<SharedState>) {
                 }
                 in_tx = false;
                 let queued = std::mem::take(&mut tx_queue);
+                let watched = std::mem::take(&mut watched_keys);
+
+                let is_dirty = watched
+                    .iter()
+                    .any(|(k, &ver)| state.store.key_version(k) != ver);
+                if is_dirty {
+                    if write_resp(&writer, &RespValue::NullArray).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+
                 let mut results = Vec::with_capacity(queued.len());
                 for q_args in queued {
                     match execute_command(&q_args, &state, true) {
