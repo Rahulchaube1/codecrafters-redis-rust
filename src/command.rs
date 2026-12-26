@@ -93,6 +93,7 @@ pub fn execute_command(
         }
         b"SET" => handle_set(args, state),
         b"GET" => handle_get(args, state),
+        b"STRLEN" => handle_strlen(args, state),
         b"TYPE" => handle_type(args, state),
         b"KEYS" => handle_keys(args, state),
         b"CONFIG" => handle_config(args, state),
@@ -230,6 +231,17 @@ fn handle_get(args: &[Vec<u8>], state: &SharedState) -> RespValue {
     match state.store.get(&args[1]) {
         Ok(Some(v)) => RespValue::BulkString(v),
         Ok(None) => RespValue::NullBulkString,
+        Err(e) => RespValue::error(e),
+    }
+}
+
+fn handle_strlen(args: &[Vec<u8>], state: &SharedState) -> RespValue {
+    if args.len() != 2 {
+        return RespValue::error("ERR wrong number of arguments for 'strlen' command");
+    }
+    match state.store.get(&args[1]) {
+        Ok(Some(v)) => RespValue::Integer(v.len() as i64),
+        Ok(None) => RespValue::Integer(0),
         Err(e) => RespValue::error(e),
     }
 }

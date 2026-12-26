@@ -633,8 +633,12 @@ fn bitmaps_full_operations() {
 
     let mut c = TestClient::connect(addr);
 
-    // SETBIT / GETBIT / grow bitmap
+    // SETBIT / GETBIT / STRLEN / grow bitmap
+    assert_eq!(c.send(&["STRLEN", "bm"]), RespValue::Integer(0));
     assert_eq!(c.send(&["SETBIT", "bm", "7", "1"]), RespValue::Integer(0));
+    assert_eq!(c.send(&["STRLEN", "bm"]), RespValue::Integer(1));
+    assert_eq!(c.send(&["SETBIT", "bm", "10", "1"]), RespValue::Integer(0));
+    assert_eq!(c.send(&["STRLEN", "bm"]), RespValue::Integer(2));
     assert_eq!(c.send(&["GETBIT", "bm", "7"]), RespValue::Integer(1));
     assert_eq!(c.send(&["GETBIT", "bm", "0"]), RespValue::Integer(0));
     assert_eq!(c.send(&["GETBIT", "bm", "100"]), RespValue::Integer(0));
